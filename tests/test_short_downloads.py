@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import struct
+import threading
 
 import pytest
 import trio
@@ -121,10 +122,21 @@ def test_ts_reader_gets_all_the_footage_before_the_error(cache, monkeypatch, blo
 
     monkeypatch.setattr(SegmentCache, "_client", client)
 
+    # A failed job removes its file: hold the verdict back until the reader has opened it.
+    opened = threading.Event()
+    check_complete = SegmentCache.check_complete
+
+    def check_when_opened(self, *args):
+        assert opened.wait(10)
+        return check_complete(self, *args)
+
+    monkeypatch.setattr(SegmentCache, "check_complete", check_when_opened)
+
     async def read_all():
         job = cache.acquire_ts_job(rec)
         await job.wait_started()
         fd = job.open_fd()
+        opened.set()
         pos = 0
         try:
             while chunk := await job.read(fd, pos, 65536):
