@@ -161,6 +161,9 @@ in the last 30 s are never evicted, so one segment larger than the limit still
 works. A 5-minute segment is roughly 45 MB, so 500M holds about a dozen; raise the
 limit to keep more.
 
+Only complete segments are cached: if a download breaks off (camera rebooted, Wi-Fi
+gone), the read fails with an I/O error and the next `open` downloads the segment again.
+
 ### Monitoring access and downloads
 
 Opening a file triggers a download (segments are slow), so the mount tracks

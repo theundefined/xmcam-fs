@@ -33,6 +33,10 @@ SEGMENT_DIRS = ("raw", "mp4", "ts")
 #: Cache files used less than this long ago are never evicted (they may be about to be opened).
 EVICT_GRACE = 30.0
 
+#: Temporary files untouched for this long were left behind by a killed process. Files in use
+#: are younger, also those of another mount that shares the cache directory.
+STALE_TEMP = 3600.0
+
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)b?\s*$", re.IGNORECASE)
 
 
@@ -43,6 +47,24 @@ def parse_size(text: str) -> int:
         raise ValueError(f"invalid size {text!r} (examples: 100M, 2G, 0 for unlimited)")
     number, unit = match.groups()
     return int(float(number) * 1024 ** ("bkmgt".index(unit.lower() or "b")))
+
+
+def check_complete(rec: Recording, received: int) -> None:
+    """Raise if a finished download is missing footage (it must not be cached for good then).
+
+    The listed length matches the received bytes on the tested cameras; it is given in
+    whole kilobytes, so allow for rounding (and up to 1% on long files).
+    """
+    expected = rec.length_bytes
+    if expected - received > max(1023, expected // 100):
+        raise XMCamError(f"download of {rec.filename} ended early ({received} of {expected} bytes)")
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _safe_stem(rec: Recording) -> str:
@@ -91,6 +113,7 @@ class SegmentCache:
 
         for sub in (*SEGMENT_DIRS, ".tmp"):
             (self.cache_dir / sub).mkdir(parents=True, exist_ok=True)
+        self._remove_stale_temp_files()
 
     # -- public ---------------------------------------------------------------
     def path_for(self, rec: Recording, view: str) -> Path:
@@ -116,9 +139,8 @@ class SegmentCache:
         if self._touch_if_cached(dest):
             return dest
         if view.lower() == "ts":  # progressive view: run the job to the end
-            job = self.ts_job(rec, display)
+            job = self.acquire_ts_job(rec, display)  # a blocking caller is a reader: never cancelled
             if job is not None:
-                job.acquire()  # a blocking caller is a reader: never cancelled
                 job._thread.join()
                 if job.error:
                     raise XMCamError(f"ts rendering failed: {job.error}")
@@ -159,11 +181,18 @@ class SegmentCache:
             return None
         with self._jobs_lock:
             job = self._jobs.get(dest)
-            if job is None or job.done:
+            if job is None or job.done or job.aborted:
                 job = TsJob(self, rec, display or _safe_stem(rec), dest, on_close=self.ts_on_close)
                 self._jobs[dest] = job
                 job.start()
         return job
+
+    def acquire_ts_job(self, rec: Recording, display: str = "") -> Optional["TsJob"]:
+        """Like :meth:`ts_job`, but the caller is already registered as a reader (``release`` it later)."""
+        while True:
+            job = self.ts_job(rec, display)
+            if job is None or job.acquire():
+                return job
 
     def ts_job_active(self, rec: Recording) -> bool:
         """True while this segment's ts rendering is still being produced."""
@@ -229,6 +258,19 @@ class SegmentCache:
         return freed
 
     # -- internals ------------------------------------------------------------
+    def _remove_stale_temp_files(self) -> None:
+        """Delete what a process killed in the middle of a download (e.g. by an unmount) left behind."""
+        limit = time.time() - STALE_TEMP
+        temp = [*(self.cache_dir / ".tmp").iterdir()]
+        for sub in SEGMENT_DIRS:
+            temp += (self.cache_dir / sub).glob("*.part")
+        for f in temp:
+            try:
+                if f.stat().st_mtime < limit:
+                    f.unlink()
+            except OSError:
+                pass
+
     def _client(self) -> DVRIPClient:
         cam = DVRIPClient(self.host, user=self.creds.username, password=self.creds.password, port=self.port)
         cam.login_or_raise()
@@ -238,10 +280,14 @@ class SegmentCache:
         tmp = dest.with_name(dest.name + ".part")
         cam = self._client()
         try:
-            download_recording(cam, rec, tmp, progress=progress, channel=self.channel, stream=self.stream)
+            received = download_recording(cam, rec, tmp, progress=progress, channel=self.channel, stream=self.stream)
+            check_complete(rec, received)
+            tmp.replace(dest)
+        except BaseException:
+            _unlink_quietly(tmp)
+            raise
         finally:
             cam.close()
-        tmp.replace(dest)
 
     def _produce_mp4(self, rec: Recording, dest: Path, progress=None, key=None) -> None:
         if not have_ffmpeg():
@@ -254,9 +300,11 @@ class SegmentCache:
         # The temp output must keep a real ``.mp4`` extension so ffmpeg can infer
         # the muxer (a ``.part`` suffix makes it fail with "no output format").
         tmp_mp4 = self.cache_dir / ".tmp" / (stem + ".partial.mp4")
-        ok = convert_raw(raw_tmp, tmp_mp4, keep_raw=False)
-        if not ok or not tmp_mp4.exists():
-            if tmp_mp4.exists():
-                tmp_mp4.unlink()
-            raise XMCamError(f"MP4 conversion failed for {rec.filename}")
-        tmp_mp4.replace(dest)
+        try:
+            ok = convert_raw(raw_tmp, tmp_mp4, keep_raw=False)
+            if not ok or not tmp_mp4.exists():
+                raise XMCamError(f"MP4 conversion failed for {rec.filename}")
+            tmp_mp4.replace(dest)
+        finally:
+            _unlink_quietly(raw_tmp)
+            _unlink_quietly(tmp_mp4)

@@ -6,6 +6,7 @@ from datetime import datetime
 
 import pytest
 
+from xmcam.exceptions import XMCamError
 from xmcam.models import Credentials, Recording
 from xmcamfs import cache as cache_mod
 from xmcamfs.cache import SegmentCache, _safe_stem
@@ -16,12 +17,12 @@ class _DummyCam:
         pass
 
 
-def _rec():
+def _rec(length=49 * 1024 * 1024):
     return Recording(
         filename="/idea0/2026-11-10/001/08.00.00-08.05.00[R][@4ab2][0].h264",
         begin_time=datetime(2026, 11, 10, 8, 0, 0),
         end_time=datetime(2026, 11, 10, 8, 5, 0),
-        length_bytes=49 * 1024 * 1024,
+        length_bytes=length,
     )
 
 
@@ -56,10 +57,10 @@ def test_ensure_raw_downloads_once(tmp_path, monkeypatch):
     monkeypatch.setattr(cache_mod, "download_recording", fake_download)
     cache = _make_cache(tmp_path, monkeypatch)
 
-    path = cache.ensure(_rec(), "raw")
+    path = cache.ensure(_rec(7), "raw")
     assert path.exists() and path.read_bytes() == b"RAWDATA"
     # Second call is served from cache; no new download.
-    cache.ensure(_rec(), "raw")
+    cache.ensure(_rec(7), "raw")
     assert calls["n"] == 1
 
 
@@ -87,7 +88,7 @@ def test_ensure_mp4_downloads_then_converts(tmp_path, monkeypatch):
     monkeypatch.setattr(cache_mod, "have_ffmpeg", lambda: True)
     cache = _make_cache(tmp_path, monkeypatch)
 
-    path = cache.ensure(_rec(), "mp4")
+    path = cache.ensure(_rec(5), "mp4")
     assert path.exists() and path.read_bytes() == b"MP4DATA"
     assert path.suffix == ".mp4"
     assert seen["out"].endswith(".mp4")
@@ -169,6 +170,58 @@ def test_ensure_evicts_after_producing(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cache_mod, "download_recording", fake_download)
     cache = _seed(tmp_path, monkeypatch, 150, [("raw", "old.xmraw", 100, 1000)])
-    path = cache.ensure(_rec(), "raw")
+    path = cache.ensure(_rec(100), "raw")
     assert path.exists()
     assert not (tmp_path / "raw" / "old.xmraw").exists()
+
+
+def _fake_download(size):
+    def fake_download(cam, rec, out_path, progress=None, channel=0, stream="Main"):
+        with open(out_path, "wb") as fh:
+            fh.write(b"x" * size)
+        return size
+
+    return fake_download
+
+
+@pytest.mark.parametrize("view", ["raw", "mp4"])
+def test_truncated_download_is_an_error_and_not_cached(tmp_path, monkeypatch, view):
+    """The connection dropped half-way: a shortened segment must not stay in the cache for good."""
+    monkeypatch.setattr(cache_mod, "have_ffmpeg", lambda: True)
+    monkeypatch.setattr(cache_mod, "convert_raw", lambda raw, mp4, keep_raw=False: bool(mp4.write_bytes(b"MP4")))
+    monkeypatch.setattr(cache_mod, "download_recording", _fake_download(50_000))
+    cache = _make_cache(tmp_path, monkeypatch)
+    with pytest.raises(XMCamError, match="50000 of 102400 bytes"):
+        cache.ensure(_rec(102_400), view)
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+    monkeypatch.setattr(cache_mod, "download_recording", _fake_download(102_000))  # listed size: whole kilobytes
+    assert cache.ensure(_rec(102_400), view).exists()
+
+
+def test_failed_conversion_leaves_no_temporary_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache_mod, "have_ffmpeg", lambda: True)
+    monkeypatch.setattr(cache_mod, "convert_raw", lambda raw, mp4, keep_raw=False: False)
+    monkeypatch.setattr(cache_mod, "download_recording", _fake_download(100))
+    cache = _make_cache(tmp_path, monkeypatch)
+    with pytest.raises(XMCamError):
+        cache.ensure(_rec(100), "mp4")
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+
+def test_leftovers_of_a_killed_process_are_removed_at_start(tmp_path, monkeypatch):
+    import os
+    import time
+
+    _make_cache(tmp_path, monkeypatch)
+    old = [tmp_path / "raw" / "a.xmraw.part", tmp_path / "ts" / "a.ts.part", tmp_path / ".tmp" / "a.xmraw"]
+    active = tmp_path / "raw" / "b.xmraw.part"  # e.g. another mount sharing the cache directory
+    segment = tmp_path / "raw" / "c.xmraw"
+    for p in [*old, active, segment]:
+        p.write_bytes(b"x")
+    day_ago = time.time() - 86400
+    for p in [*old, segment]:
+        os.utime(p, (day_ago, day_ago))
+    _make_cache(tmp_path, monkeypatch)
+    assert not any(p.exists() for p in old)
+    assert active.exists() and segment.exists()
