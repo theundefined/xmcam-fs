@@ -69,6 +69,10 @@ def ts_size_estimate(length_bytes: int) -> int:
     return int(length_bytes * 1.15) + 256 * 1024
 
 
+def _size_estimate(rec: Recording, view: Optional[str]) -> int:
+    return ts_size_estimate(rec.length_bytes) if view == VIEW_TS else rec.length_bytes
+
+
 def _base_name(rec: Recording) -> str:
     """Return ``HH.MM.SS-HH.MM.SS`` for a recording (without extension).
 
@@ -149,7 +153,7 @@ class FsTree:
             # size is only known after conversion. Keep this in mind when
             # the FUSE layer reports st_size. "ts" is also an upper bound
             # (MPEG-TS overhead + audio), as it is served while being produced.
-            size=ts_size_estimate(rec.length_bytes) if view == VIEW_TS else rec.length_bytes,
+            size=_size_estimate(rec, view),
             mtime=self._file_mtime(rec),
         )
         self._nodes[node.inode] = node
@@ -192,7 +196,7 @@ class FsTree:
             ):
                 continue
             node.recording = rec
-            node.size = rec.length_bytes
+            node.size = _size_estimate(rec, node.view)
             node.mtime = self._file_mtime(rec)
             result.updated.append((node, old))
 

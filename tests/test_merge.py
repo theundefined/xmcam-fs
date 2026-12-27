@@ -3,7 +3,7 @@
 from datetime import datetime
 
 from xmcam.models import Recording
-from xmcamfs.tree import ROOT_INODE, FsTree, slot_key
+from xmcamfs.tree import ROOT_INODE, FsTree, slot_key, ts_size_estimate
 
 
 def rec(begin, end, token="71db", event="R", length=1000, day=11):
@@ -99,3 +99,10 @@ def test_remove_slots_drops_files_and_empty_directories():
     tree.remove_slots([slot_key(b)])
     assert names(tree, "2026-11-11", "mp4") == ["08.05.00-08.10.00.mp4"]  # date dir stays while it has files
     assert tree.remove_slots([slot_key(a)]) == []  # unknown slot: no-op
+
+
+def test_updated_ts_file_keeps_an_upper_bound_size():
+    tree = FsTree.from_recordings([rec("08.00.00", "08.05.00", length=1000)])
+    tree.merge([rec("08.00.00", "08.06.00", length=2_000_000)])
+    sizes = {n.view: n.size for n in tree._nodes.values() if n.kind == "file"}
+    assert sizes == {"mp4": 2_000_000, "raw": 2_000_000, "ts": ts_size_estimate(2_000_000)}
