@@ -11,13 +11,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from xmcam.dvrip import DVRIPClient
-from xmcam.exceptions import XMCamError
+from xmcam.exceptions import DownloadError, XMCamError
 from xmcam.media import convert_raw, have_ffmpeg
 from xmcam.models import Credentials, Recording
 from xmcam.playback import download_recording
@@ -37,6 +38,10 @@ EVICT_GRACE = 30.0
 #: are younger, also those of another mount that shares the cache directory.
 STALE_TEMP = 3600.0
 
+#: The temporary files this module creates. Nothing else is cleaned up: ``--cache-dir`` may
+#: point at a directory that also holds other people's files.
+TEMP_PATTERNS = (".tmp/*.xmraw", ".tmp/*.xmraw.part", ".tmp/*.partial.mp4", "raw/*.xmraw.part", "ts/*.ts.part")
+
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)b?\s*$", re.IGNORECASE)
 
 
@@ -47,17 +52,6 @@ def parse_size(text: str) -> int:
         raise ValueError(f"invalid size {text!r} (examples: 100M, 2G, 0 for unlimited)")
     number, unit = match.groups()
     return int(float(number) * 1024 ** ("bkmgt".index(unit.lower() or "b")))
-
-
-def check_complete(rec: Recording, received: int) -> None:
-    """Raise if a finished download is missing footage (it must not be cached for good then).
-
-    The listed length matches the received bytes on the tested cameras; it is given in
-    whole kilobytes, so allow for rounding (and up to 1% on long files).
-    """
-    expected = rec.length_bytes
-    if expected - received > max(1023, expected // 100):
-        raise XMCamError(f"download of {rec.filename} ended early ({received} of {expected} bytes)")
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -110,6 +104,9 @@ class SegmentCache:
         self.ts_on_close = ts_on_close  # "cancel" | "finish": what a ts download does when its last reader closes
         self._jobs: Dict[Path, "TsJob"] = {}  # ts segments being produced right now
         self._jobs_lock = threading.Lock()
+        # (filename, listed length) -> bytes received when the download last ended short of it.
+        # Only used while holding the download lock.
+        self._short: Dict[Tuple[str, int], int] = {}
 
         for sub in (*SEGMENT_DIRS, ".tmp"):
             (self.cache_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -261,15 +258,37 @@ class SegmentCache:
     def _remove_stale_temp_files(self) -> None:
         """Delete what a process killed in the middle of a download (e.g. by an unmount) left behind."""
         limit = time.time() - STALE_TEMP
-        temp = [*(self.cache_dir / ".tmp").iterdir()]
-        for sub in SEGMENT_DIRS:
-            temp += (self.cache_dir / sub).glob("*.part")
-        for f in temp:
-            try:
-                if f.stat().st_mtime < limit:
-                    f.unlink()
-            except OSError:
-                pass
+        for pattern in TEMP_PATTERNS:
+            for f in list(self.cache_dir.glob(pattern)):
+                try:
+                    st = f.lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_mtime < limit:
+                        f.unlink()
+                except OSError:
+                    pass
+
+    def check_complete(self, rec: Recording, received: int) -> None:
+        """Raise if a download that ended without a connection error is missing footage.
+
+        A shortened segment must not be cached for good. The listed length matches the
+        received bytes on the tested cameras; it is given in whole kilobytes, so allow for
+        rounding (and up to 1% on long files). Other firmware may list more than it has:
+        when a second download ends at exactly the same length, that is all there is, and
+        the segment is accepted.
+        """
+        expected = rec.length_bytes
+        key = (rec.filename, expected)
+        if expected - received <= max(1023, expected // 100):
+            self._short.pop(key, None)
+            return
+        if received > 0 and self._short.get(key) == received:
+            log.warning(
+                "%s: got %d of %d listed bytes, the same as before; accepting it", rec.filename, received, expected
+            )
+            return
+        if received > 0:
+            self._short[key] = received
+        raise XMCamError(f"download of {rec.filename} ended early ({received} of {expected} bytes)")
 
     def _client(self) -> DVRIPClient:
         cam = DVRIPClient(self.host, user=self.creds.username, password=self.creds.password, port=self.port)
@@ -278,10 +297,22 @@ class SegmentCache:
 
     def _download_raw(self, rec: Recording, dest: Path, progress=None) -> None:
         tmp = dest.with_name(dest.name + ".part")
+        received = 0
+
+        def count(n: int) -> None:
+            nonlocal received
+            received = n
+            if progress is not None:
+                progress(n)
+
         cam = self._client()
         try:
-            received = download_recording(cam, rec, tmp, progress=progress, channel=self.channel, stream=self.stream)
-            check_complete(rec, received)
+            try:
+                received = download_recording(cam, rec, tmp, progress=count, channel=self.channel, stream=self.stream)
+            except DownloadError:  # newer xmcam-py: a short stream, but also a refused claim (nothing received)
+                if received == 0:
+                    raise
+            self.check_complete(rec, received)
             tmp.replace(dest)
         except BaseException:
             _unlink_quietly(tmp)

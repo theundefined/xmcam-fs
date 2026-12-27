@@ -163,6 +163,9 @@ limit to keep more.
 
 Only complete segments are cached: if a download breaks off (camera rebooted, Wi-Fi
 gone), the read fails with an I/O error and the next `open` downloads the segment again.
+If the camera itself lists more data than it has, the first `open` fails the same way; when
+the second download ends at exactly the same length, the segment is accepted and cached,
+with a warning in the log.
 
 ### Monitoring access and downloads
 

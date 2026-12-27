@@ -26,11 +26,10 @@ from typing import Callable, List, Optional
 
 import trio
 
-from xmcam.exceptions import XMCamError
+from xmcam.exceptions import DownloadError, XMCamError
 from xmcam.media import XmDemuxer, codec_from_es, have_ffmpeg
 from xmcam.playback import iter_recording
 
-from .cache import check_complete
 from .tsmux import FrameClock, TsVideoWriter
 
 log = logging.getLogger("xmcamfs")
@@ -359,7 +358,14 @@ class TsJob:
                     ts += writer.frame(payload, seconds, key)
                 return bytes(ts), bytes(au)
 
-            for chunk in gen:
+            def chunks():
+                try:
+                    yield from gen
+                except DownloadError:  # newer xmcam-py: a short stream, but also a refused claim (nothing received)
+                    if received == 0:
+                        raise
+
+            for chunk in chunks():
                 self._check_cancelled()
                 if mux is not None and mux.output_error is not None:
                     break
@@ -375,13 +381,12 @@ class TsJob:
                         pre_ts, pre_a = bytearray(), bytearray()
                 else:
                     mux.write(ts, audio)
-            if mux is None or mux.output_error is None:
-                check_complete(rec, received)
             ts, audio = convert(dem.finish_events())
             if mux is None:
                 pre_ts += ts
                 pre_a += audio
                 if writer is None:
+                    cache.check_complete(rec, received)
                     raise XMCamError("no video in the recording")
                 mux = self._start_mux(dem, pre_ts, pre_a)
             else:
@@ -392,6 +397,7 @@ class TsJob:
             if rc != 0 or self.written <= 0:
                 tail = mux.stderr_tail.decode("utf-8", "replace").strip()
                 raise XMCamError(f"ffmpeg failed (rc={rc}): {tail}")
+            cache.check_complete(rec, received)  # last: the readers get all the footage there is
             ok = True
         except BaseException:
             if mux is not None:

@@ -217,11 +217,21 @@ def test_leftovers_of_a_killed_process_are_removed_at_start(tmp_path, monkeypatc
     old = [tmp_path / "raw" / "a.xmraw.part", tmp_path / "ts" / "a.ts.part", tmp_path / ".tmp" / "a.xmraw"]
     active = tmp_path / "raw" / "b.xmraw.part"  # e.g. another mount sharing the cache directory
     segment = tmp_path / "raw" / "c.xmraw"
-    for p in [*old, active, segment]:
+    old += [tmp_path / ".tmp" / "b.xmraw.part", tmp_path / ".tmp" / "b.partial.mp4"]
+    # Somebody else's files, e.g. with --cache-dir pointing at a directory already in use.
+    foreign = [
+        tmp_path / ".tmp" / "notes.txt",
+        tmp_path / ".tmp" / "holiday.mp4",
+        tmp_path / "raw" / "film.part",
+        tmp_path / "mp4" / "film.mp4.part",
+        tmp_path / "ts" / "film.part",
+    ]
+    for p in [*old, active, segment, *foreign]:
         p.write_bytes(b"x")
     day_ago = time.time() - 86400
-    for p in [*old, segment]:
+    for p in [*old, segment, *foreign]:
         os.utime(p, (day_ago, day_ago))
     _make_cache(tmp_path, monkeypatch)
     assert not any(p.exists() for p in old)
     assert active.exists() and segment.exists()
+    assert all(p.exists() for p in foreign)
