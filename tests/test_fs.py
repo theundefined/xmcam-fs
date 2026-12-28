@@ -10,12 +10,13 @@ import errno
 import stat
 from datetime import datetime
 
+import pyfuse3
 import pytest
 import trio
 
 from xmcam.models import Recording
 from xmcamfs.fs import CameraFs
-from xmcamfs.tree import ROOT_INODE, FsTree
+from xmcamfs.tree import ROOT_INODE, FsTree, slot_key
 
 
 def _tree():
@@ -90,3 +91,35 @@ def test_file_size_uses_real_cached_size(tmp_path):
     file_node = tree.list_children(mp4.inode)[0]
     attr = trio.run(fs.getattr, file_node.inode)
     assert attr.st_size == 1234  # real cached size, not the length estimate
+
+
+def test_readdir_survives_a_removal_between_two_calls(monkeypatch):
+    """The kernel reads a directory in pieces; pruning in between must not hide remaining files."""
+    recs = [
+        Recording(filename=f"/{n}.h264", begin_time=datetime(2026, 11, 10, n), end_time=None, length_bytes=1)
+        for n in range(6)
+    ]
+    tree = FsTree.from_recordings(recs, views=["raw"])
+    fs = CameraFs(tree, cache=None)
+    raw = tree.list_children(tree.list_children(ROOT_INODE)[0].inode)[0]
+    listed = []
+
+    def reply(token, name, attr, next_id):
+        if len(listed) - token >= 3:
+            return False  # the kernel's buffer is full
+        listed.append((name, next_id))
+        return True
+
+    monkeypatch.setattr(pyfuse3, "readdir_reply", reply)
+    trio.run(fs.readdir, raw.inode, 0, 0)
+    assert len(listed) == 3
+    tree.remove_slots([slot_key(recs[0])])
+    trio.run(fs.readdir, raw.inode, listed[-1][1], 3)
+    assert [name[:2] for name, _ in listed] == [b"00", b"01", b"02", b"03", b"04", b"05"]
+
+
+def test_readdir_root_lists_dates_and_status(monkeypatch):
+    names = []
+    monkeypatch.setattr(pyfuse3, "readdir_reply", lambda token, name, attr, next_id: names.append(name) or True)
+    trio.run(_fs().readdir, ROOT_INODE, 0, None)
+    assert names == [b"2026-11-10", b".status"]

@@ -15,6 +15,7 @@ from datetime import datetime
 import pytest
 import trio
 
+from xmcam.exceptions import XMCamError
 from xmcam.media import have_ffmpeg
 from xmcam.models import Credentials, Recording
 from xmcamfs import stream as stream_mod
@@ -25,7 +26,8 @@ from xmcamfs.tree import FsTree
 
 pytestmark = pytest.mark.skipif(not have_ffmpeg() or shutil.which("ffprobe") is None, reason="needs ffmpeg/ffprobe")
 
-SECONDS = 4
+#: Tests hold back the second half; recent ffmpeg versions need about 3 s of input before the first output.
+SECONDS = 12
 FPS = 12
 
 
@@ -286,3 +288,72 @@ def test_ts_open_fails_with_eio_when_ffmpeg_is_missing(tmp_path, monkeypatch, bl
     with pytest.raises(Exception) as exc:
         trio.run(fs.open, node.inode, os.O_RDONLY, None)
     assert getattr(exc.value, "errno", None) == errno.EIO
+
+
+def test_truncated_download_is_not_cached_as_ts(tmp_path, monkeypatch, blob):
+    cache = _cache(tmp_path, monkeypatch, blob)
+    with pytest.raises(XMCamError, match="ended early"):
+        cache.ensure(_rec(len(blob) * 2), "ts", "clip.ts")
+    assert not list((tmp_path / "cache" / "ts").iterdir())
+
+
+def test_reopen_after_grace_while_waiting_for_the_camera(tmp_path, monkeypatch, blob):
+    """A queued job whose reader left must not fail the next reader with "cancelled"."""
+    cache = _cache(tmp_path, monkeypatch, blob)
+    rec = _rec(len(blob))
+    node_fs = CameraFs(FsTree.from_recordings([rec], views=["ts"]), cache)
+    node = next(n for n in node_fs.tree._nodes.values() if n.kind == "file")
+
+    async def scenario():
+        cache._download_lock.acquire()  # another segment is being downloaded
+        job = cache.ts_job(rec, "clip.ts")
+        job.grace = 0.05
+        job.acquire()
+        job.release()
+        while not job.cancelled:
+            await trio.sleep(0.01)
+
+        async def finish_the_other_download():
+            await trio.sleep(0.1)
+            cache._download_lock.release()
+
+        async with trio.open_nursery() as nursery:
+            nursery.start_soon(finish_the_other_download)
+            info = await node_fs.open(node.inode, os.O_RDONLY, None)
+        pos = 0
+        while chunk := await node_fs.read(info.fh, pos, 1 << 20):
+            pos += len(chunk)
+        await node_fs.release(info.fh)
+        return pos
+
+    assert trio.run(scenario) == cache.path_for(rec, "ts").stat().st_size
+
+
+def test_aborted_job_is_replaced(tmp_path, monkeypatch, blob):
+    cache = _cache(tmp_path, monkeypatch, blob, endless=True)
+    rec = _rec(len(blob) * 100)
+    job = cache.ts_job(rec)
+    job.cancelled = True
+    while not job.done:
+        time.sleep(0.01)
+    assert job.acquire() is False
+    other = cache.ts_job(rec)
+    assert other is not job and other.acquire()
+    other.cancelled = True
+    other._thread.join(timeout=30)
+    assert other.done
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+def test_full_disk_fails_instead_of_hanging(tmp_path, monkeypatch, blob):
+    cache = _cache(tmp_path, monkeypatch, blob)
+    rec = _rec(len(blob))
+    os.symlink("/dev/full", str(cache.path_for(rec, "ts")) + ".part")
+    job = cache.ts_job(rec, "clip.ts")
+    job._thread.join(timeout=20)
+    hung = job._thread.is_alive()
+    if hung:  # do not leave the stuck ffmpeg behind
+        subprocess.run(["pkill", "-P", str(os.getpid()), "ffmpeg"])
+    assert not hung
+    assert "No space left" in job.error
+    assert not cache.is_busy()

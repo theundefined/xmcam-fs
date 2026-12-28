@@ -26,7 +26,7 @@ from typing import Callable, List, Optional
 
 import trio
 
-from xmcam.exceptions import XMCamError
+from xmcam.exceptions import DownloadError, XMCamError
 from xmcam.media import XmDemuxer, codec_from_es, have_ffmpeg
 from xmcam.playback import iter_recording
 
@@ -80,6 +80,7 @@ class _Mux:
         cmd += ["-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"]
         self.job = job
         self.stderr_tail = b""
+        self.output_error: Optional[OSError] = None  # the output file could not be written (e.g. disk full)
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds
         )
@@ -175,18 +176,21 @@ class _Mux:
         stdout = self.proc.stdout
         assert stdout is not None
         fd = stdout.fileno()
-        with open(self.job.part, "wb") as out:
-            while True:
-                try:
+        try:
+            with open(self.job.part, "wb", buffering=0) as out:
+                while True:
                     chunk = os.read(fd, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                out.write(chunk)
-                out.flush()
-                self.job.written += len(chunk)
-                self.job._progress = time.monotonic()
+                    if not chunk:
+                        break
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[out.write(view) :]
+                    self.job.written += len(chunk)
+                    self.job._progress = time.monotonic()
+        except OSError as exc:
+            # Nobody reads ffmpeg's output any more: it would block forever, and the download lock with it.
+            self.output_error = exc
+            self.proc.kill()
 
 
 class TsJob:
@@ -203,7 +207,8 @@ class TsJob:
         self.written = 0  # bytes of TS output available in ``part``
         self.done = False  # finished (successfully or not); see ``error``
         self.error: Optional[str] = None
-        self.cancelled = False
+        self.cancelled = False  # asked to stop; a new reader can still revoke it, until ``aborted``
+        self.aborted = False  # the producer is stopping because of ``cancelled``
         self.callbacks: List[Callable[["TsJob"], None]] = []  # called from the producer thread when done
         self._readers = 0
         self._lock = threading.Lock()
@@ -215,12 +220,17 @@ class TsJob:
         self._thread.start()
 
     # -- readers (trio thread) ----------------------------------------------------------
-    def acquire(self) -> None:
+    def acquire(self) -> bool:
+        """Register a reader. False if the job is already being torn down (get a new one then)."""
         with self._lock:
+            if self.aborted:
+                return False
+            self.cancelled = False
             self._readers += 1
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+            return True
 
     def release(self) -> None:
         with self._lock:
@@ -266,25 +276,32 @@ class TsJob:
         return os.pread(fd, min(size, self.written - off), off)
 
     # -- producer thread ---------------------------------------------------------------------
+    def _check_cancelled(self) -> None:
+        with self._lock:
+            if self.cancelled:
+                self.aborted = True
+                raise _Cancelled()
+
     def _run(self) -> None:
         cache = self.cache
         try:
             with cache._download_lock:  # one playback channel per camera
-                if self.cancelled:
-                    raise _Cancelled()
-                self._produce()
-                os.replace(self.part, self.dest)
+                try:
+                    self._check_cancelled()
+                    self._produce()
+                    os.replace(self.part, self.dest)
+                except BaseException:
+                    try:  # still under the lock: a job that replaces this one writes to the same name
+                        os.remove(self.part)
+                    except OSError:
+                        pass
+                    raise
         except _Cancelled:
             self.error = "cancelled"
         except Exception as exc:  # noqa: BLE001 - reported to readers as EIO
             log.error("ts %s failed: %s", self.display, exc)
             self.error = str(exc) or exc.__class__.__name__
         finally:
-            if self.error:
-                try:
-                    os.remove(self.part)
-                except OSError:
-                    pass
             with cache._jobs_lock:
                 if cache._jobs.get(self.dest) is self:
                     del cache._jobs[self.dest]
@@ -341,9 +358,17 @@ class TsJob:
                     ts += writer.frame(payload, seconds, key)
                 return bytes(ts), bytes(au)
 
-            for chunk in gen:
-                if self.cancelled:
-                    raise _Cancelled()
+            def chunks():
+                try:
+                    yield from gen
+                except DownloadError:  # newer xmcam-py: a short stream, but also a refused claim (nothing received)
+                    if received == 0:
+                        raise
+
+            for chunk in chunks():
+                self._check_cancelled()
+                if mux is not None and mux.output_error is not None:
+                    break
                 received += len(chunk)
                 if tracker is not None:
                     tracker.update(key, received)
@@ -361,14 +386,18 @@ class TsJob:
                 pre_ts += ts
                 pre_a += audio
                 if writer is None:
+                    cache.check_complete(rec, received)
                     raise XMCamError("no video in the recording")
                 mux = self._start_mux(dem, pre_ts, pre_a)
             else:
                 mux.write(ts, audio)
             rc = mux.finish()
+            if mux.output_error is not None:
+                raise XMCamError(f"cannot write the ts file: {mux.output_error}")
             if rc != 0 or self.written <= 0:
                 tail = mux.stderr_tail.decode("utf-8", "replace").strip()
                 raise XMCamError(f"ffmpeg failed (rc={rc}): {tail}")
+            cache.check_complete(rec, received)  # last: the readers get all the footage there is
             ok = True
         except BaseException:
             if mux is not None:
@@ -382,7 +411,7 @@ class TsJob:
             cam.close()
             if tracker is not None:
                 size = self.written if ok else None
-                tracker.finish(key, ok=ok, size=size, cancelled=self.cancelled)
+                tracker.finish(key, ok=ok, size=size, cancelled=self.aborted)
 
     def _start_mux(self, dem: XmDemuxer, pre_ts: bytearray, pre_a: bytearray) -> _Mux:
         audio_rate = dem.audio_rate if (dem.audio_codec == "alaw" and pre_a) else None

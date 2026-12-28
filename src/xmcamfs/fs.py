@@ -156,13 +156,15 @@ class CameraFs(pyfuse3.Operations):
         return inode
 
     async def readdir(self, inode, start_id, token):
-        entries = [(os.fsencode(n.name), self._attr(n)) for n in self.tree.list_children(inode)]
-        if inode == ROOT_INODE:  # expose the status file (visible with ls -a)
-            entries.append((os.fsencode(STATUS_NAME), self._status_attr()))
-        for idx in range(start_id, len(entries)):
-            name_b, attr = entries[idx]
-            if not pyfuse3.readdir_reply(token, name_b, attr, idx + 1):
-                break
+        # The kernel reads a big directory in several calls and the tree can change in
+        # between, so the position is an inode (never reused, new ones are higher), not an index.
+        for node in sorted(self.tree.list_children(inode), key=lambda n: n.inode):
+            if node.inode <= start_id:
+                continue
+            if not pyfuse3.readdir_reply(token, os.fsencode(node.name), self._attr(node), node.inode):
+                return
+        if inode == ROOT_INODE and start_id < STATUS_INODE:  # expose the status file (visible with ls -a)
+            pyfuse3.readdir_reply(token, os.fsencode(STATUS_NAME), self._status_attr(), STATUS_INODE)
 
     async def releasedir(self, fh):
         return
@@ -240,10 +242,9 @@ class CameraFs(pyfuse3.Operations):
         """
         token = trio.lowlevel.current_trio_token()
         try:
-            job = self.cache.ts_job(node.recording, node.name)
+            job = self.cache.acquire_ts_job(node.recording, node.name)
             if job is None:  # finished and cached in the meantime
                 return await self._open_cached(node)
-            job.acquire()
             try:
                 await job.wait_started()
                 fd = job.open_fd()
